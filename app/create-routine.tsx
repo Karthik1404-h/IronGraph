@@ -66,20 +66,46 @@ export default function CreateRoutineScreen() {
     try {
       const { data: { user } } = await supabase.auth.getUser();
       if (!user) return;
-      
-      const cached = await getCachedData<Exercise[]>('exercises_library_data_v3');
-      if (cached) setExercises(cached);
 
-      const { data, error } = await supabase
-        .from('exercises')
-        .select('*')
-        .or(`user_id.is.null,user_id.eq.${user.id}`)
-        .order('name');
-        
-      if (error) throw error;
-      if (data) {
-        setExercises(data);
-        await cacheData('exercises_library_data_v3', data);
+      const cacheKey = `exercises_library_data_v3_${user.id}_all`;
+      const cached = await getCachedData<Exercise[]>(cacheKey);
+      if (cached) {
+        setExercises(cached);
+        setIsLoading(false);
+      }
+
+      // Supabase PostgREST caps unpaginated responses at 1000 rows, so fetch in pages
+      let allData: Exercise[] = [];
+      let from = 0;
+      const step = 1000;
+      let fetchMore = true;
+
+      while (fetchMore) {
+        const { data, error } = await supabase
+          .from('exercises')
+          .select('*')
+          .or(`user_id.is.null,user_id.eq.${user.id}`)
+          .order('name', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, from + step - 1);
+
+        if (error) throw error;
+
+        if (data && data.length > 0) {
+          allData = [...allData, ...data];
+          if (data.length < step) {
+            fetchMore = false;
+          } else {
+            from += step;
+          }
+        } else {
+          fetchMore = false;
+        }
+      }
+
+      if (allData.length > 0) {
+        setExercises(allData);
+        await cacheData(cacheKey, allData);
       }
     } catch (err: any) {
       console.error(err);
@@ -89,8 +115,20 @@ export default function CreateRoutineScreen() {
   };
 
   const filteredExercises = useMemo(() => {
-    return exercises.filter(e => {
-      if (!e.name.toLowerCase().includes(searchQuery.toLowerCase())) return false;
+    // Deduplicate by name (preferring Gym/Calisthenics) to match the exercise library and workout picker
+    const uniqueMap = new Map<string, Exercise>();
+    for (const e of exercises) {
+      const key = e.name.toLowerCase().trim();
+      if (!uniqueMap.has(key) || e.category === 'Gym' || e.category === 'Calisthenics') {
+        uniqueMap.set(key, e);
+      }
+    }
+
+    const normalizedSearch = searchQuery.toLowerCase().replace(/[\s-]/g, '');
+
+    return Array.from(uniqueMap.values()).filter(e => {
+      const normalizedName = e.name.toLowerCase().replace(/[\s-]/g, '');
+      if (!normalizedName.includes(normalizedSearch)) return false;
       if (selectedCategory === 'All') return true;
       if (selectedCategory === 'Calisthenics') return e.equipment === 'body weight' || e.category === 'Calisthenics';
       if (selectedCategory === 'Gym') return (e.equipment && e.equipment !== 'body weight') || e.category === 'Gym';

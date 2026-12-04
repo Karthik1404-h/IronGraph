@@ -527,6 +527,7 @@ export default function WorkoutScreen() {
     }
 
     if (setsToSave.length === 0) {
+      await supabase.from('workout_sets').delete().eq('workout_id', workoutId);
       await supabase.from('workouts').delete().eq('id', workoutId);
       router.back();
       return;
@@ -534,14 +535,25 @@ export default function WorkoutScreen() {
 
     setIsLoading(true);
     try {
-      await supabase.from('workout_sets').insert(setsToSave);
+      if (editWorkoutId) {
+        // EDIT MODE: delete-and-reinsert to avoid duplicating existing sets
+        const { error: deleteErr } = await supabase
+          .from('workout_sets')
+          .delete()
+          .eq('workout_id', editWorkoutId);
+        if (deleteErr) throw deleteErr;
+      }
+
+      const { error: insertErr } = await supabase.from('workout_sets').insert(setsToSave);
+      if (insertErr) throw insertErr;
       
       const updatePayload: any = { start_time: workoutDate.toISOString() };
       if (!editWorkoutId) {
         updatePayload.end_time = new Date().toISOString();
       }
       
-      await supabase.from('workouts').update(updatePayload).eq('id', workoutId);
+      const { error: updateErr } = await supabase.from('workouts').update(updatePayload).eq('id', workoutId);
+      if (updateErr) throw updateErr;
       router.back();
     } catch (err: any) {
       Alert.alert('Error', err.message || 'Failed to save workout.');
@@ -709,7 +721,7 @@ export default function WorkoutScreen() {
         },
       ]
     );
-  }, [workoutId, saveAndExit, router]);
+  }, [workoutId, editWorkoutId, saveAndExit, router]);
 
   // Intercept Android hardware back button
   // If workout is already saved (summary showing) → go home directly, no dialog.
