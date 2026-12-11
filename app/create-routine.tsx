@@ -6,6 +6,7 @@ import {
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { supabase } from '../lib/supabase';
 import { getCachedData, cacheData } from '../lib/cache';
+import { getExerciseEmoji, TrackingType } from '../lib/exerciseMetrics';
 
 // Re-declare local type to avoid circular dependency or missing export
 type Exercise = {
@@ -15,6 +16,8 @@ type Exercise = {
   target?: string;
   muscle_group?: string;
   equipment?: string;
+  tracking_type?: TrackingType;
+  bw_multiplier?: number;
 };
 
 const CATEGORIES = ['All', 'chest', 'back', 'upper legs', 'waist', 'shoulders', 'cardio', 'upper arms', 'lower legs', 'lower arms', 'neck', 'Gym', 'Calisthenics'];
@@ -330,7 +333,7 @@ export default function CreateRoutineScreen() {
                     }}
                   >
                     <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, paddingRight: 16 }}>
-                      <Text style={{ fontSize: 16, marginRight: 8 }}>{item.category === 'Gym' ? '🏋️' : '🤸'}</Text>
+                      <Text style={{ fontSize: 16, marginRight: 8 }}>{getExerciseEmoji(item)}</Text>
                       <Text className="flex-1 mr-4" style={{ color: '#FFF', fontSize: 16, fontWeight: '500' }} numberOfLines={2} ellipsizeMode="tail">{item.name}</Text>
                     </View>
                     <Text style={{ color: '#39FF14', fontSize: 20 }}>+</Text>

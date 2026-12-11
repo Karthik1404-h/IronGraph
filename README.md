@@ -48,6 +48,12 @@ Whether you are logging daily weight changes, analyzing long-term trends, or com
 *   **Row Level Security (RLS)**: Strict PostgreSQL database policies ensuring users can only read, write, or modify their own private health data and avatars.
 *   **Race-Condition Immune**: Built with proactive `isMounted` hook guards and component lifecycle safeguards to guarantee smooth transitions during rapid authentication shifts.
 
+### 🏋️ 5. Adaptive Multi-Type Workout & Routine Logging
+*   **5 Exercise Tracking Modes**: Supports **Weight & Reps** (`weighted_reps`), **Bodyweight & Reps** (`bodyweight_reps`), **Cardio Distance / Speed / Time** (`distance_speed`), **Timed Holds** (`duration`), and **Reps Only** (`reps_only` for boxing/striking/drills).
+*   **Smart Cardio Auto-Calculation**: Enter any 2 of **Distance (km)**, **Speed (km/h)**, or **Time (`M:SS` or minutes)** and IronGraph automatically computes the 3rd in real time (formatting calculated time as `5:30`).
+*   **Biomechanical Calisthenics Volume**: Uses your tracked body weight from `weight_logs` combined with per-exercise multipliers (e.g., `1.0×` for pull-ups/dips, `0.65×` for push-ups, `0.7×` for squats/lunges, `0.45×` for core) plus any added weight so bodyweight workouts reflect accurate training volume.
+*   **Custom Routines & Exercise Library**: Build reusable workout templates and customize tracking types and bodyweight multipliers in `Manage Exercises`.
+
 ---
 
 ## 🛠️ Technology Stack
@@ -96,7 +102,9 @@ EXPO_PUBLIC_SUPABASE_ANON_KEY=your-supabase-anon-public-key
 ### 4. Setup Supabase Database Schemas
 Navigate to your Supabase Dashboard -> **SQL Editor**, paste and execute the following SQL scripts included in the repository root:
 1.  **`supabase_storage_schema.sql`**: Initializes the `avatars` storage bucket and applies user-scoped RLS upload/delete policies.
-2.  **Social & Weight Tables**: Ensure your PostgreSQL database has the required tables (`profiles`, `weight_logs`, and `friendships`) configured with RLS.
+2.  **`supabase_workout_schema.sql`**: Creates `exercises`, `workouts`, and `workout_sets` tables with RLS policies.
+3.  **`supabase_exercise_types_migration.sql`**: Adds `tracking_type`, `bw_multiplier`, and cardio/duration/bodyweight snapshot columns (`distance_km`, `speed_kmh`, `duration_seconds`, `bodyweight_kg`), and backfills existing exercises.
+4.  **Social & Weight Tables**: Run `supabase_social_schema.sql` and `supabase_weight_logs_rls.sql` so `profiles`, `weight_logs`, and `friendships` are configured with RLS.
 
 ### 5. Start the Development Server
 Since IronGraph utilizes native libraries (such as `expo-image-picker`), run the app using Expo Dev Client:
@@ -121,6 +129,13 @@ Need to distribute an internal test build to your friends or beta testers withou
    eas build --profile preview -p android
    ```
 3. Once the cloud build completes, download the `.apk` directly from your terminal link or Expo dashboard and install it on any Android device!
+
+### Over-the-Air (OTA) Updates with EAS Update
+When making JS/TypeScript or asset changes without modifying native dependencies, push an instant OTA update to testers on the `preview` channel (configured in `eas.json`) using:
+```bash
+eas update --branch preview --message " "
+```
+Replace `" "` with a brief description of your update. To target other channels, swap `preview` for `development` or `production`.
 
 ---
 
@@ -169,7 +184,7 @@ erDiagram
 - [x] **Phase 3**: Global User Directory & Friend Request System
 - [x] **Phase 4**: Weekly Delta Leaderboard & Dual-Timeline Head-to-Head Comparison
 - [x] **Phase 5**: Camera Roll Avatar Uploads & Custom Username Engine
-- [ ] **Phase 6**: Dashboard Workout Logging (Sets, Reps & Exercise Library)
+- [x] **Phase 6**: Dashboard Workout Logging (Multi-Type Exercises, Routines & Exercise Library)
 - [ ] **Phase 7**: Active Training Streaks & Gym Gamification Badges
 - [ ] **Phase 8**: Push Notifications for Friend Requests & Workout Reminders
 

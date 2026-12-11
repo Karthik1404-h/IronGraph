@@ -16,6 +16,25 @@ import {
   View
 } from 'react-native';
 import { supabase } from '../lib/supabase';
+import {
+  CardioField,
+  PersonalRecord,
+  TrackingType,
+  WorkoutSetMetrics,
+  formatDecimalCompact,
+  formatDurationSeconds,
+  formatMinutesAsClock,
+  formatPRDisplayForType,
+  getExerciseEmoji,
+  getSetVolumeKg,
+  hasSetDataForType,
+  isBetterRecordForType,
+  isMissingColumnError,
+  parseClockOrMinutesToMinutes,
+  recomputeCardioFields,
+  resolveBwMultiplier,
+  resolveTrackingType,
+} from '../lib/exerciseMetrics';
 
 type Exercise = {
   id: string;
@@ -24,58 +43,136 @@ type Exercise = {
   target?: string;
   muscle_group?: string;
   equipment?: string;
+  tracking_type?: TrackingType;
+  bw_multiplier?: number;
 };
 
 type SetEntry = {
   set_number: number;
   weight: string;
   reps: string;
+  distance: string;
+  speed: string;
+  duration: string;
+  cardioEditedFields?: CardioField[];
+  cardioAutoField?: CardioField | null;
+  bodyweightKg?: number | null;
+  legacyNote?: string;
   logged: boolean;
   loggedAt?: string;
   prevWeight?: string;
   prevReps?: string;
+  prevDistance?: string;
+  prevSpeed?: string;
+  prevDuration?: string;
 };
 
 type SelectedExercise = {
   exercise: Exercise;
   sets: SetEntry[];
-  pr: { weight: number; reps: number } | null;
+  pr: PersonalRecord | null;
 };
 
-const formatPRDisplay = (pr: { weight: number; reps: number }) => {
-  if (pr.weight > 0) {
-    return `${pr.weight} kg × ${pr.reps} reps`;
-  }
-  return `BW × ${pr.reps} reps`;
+const createEmptySet = (setNumber: number): SetEntry => ({
+  set_number: setNumber,
+  weight: '',
+  reps: '',
+  distance: '',
+  speed: '',
+  duration: '',
+  logged: false,
+});
+
+const setEntryToMetrics = (
+  s: SetEntry,
+  type: TrackingType,
+  fallbackBwKg?: number | null
+): WorkoutSetMetrics => {
+  const parseDec = (v: string) => parseFloat(String(v || '').replace(',', '.')) || 0;
+  const w = parseDec(s.weight);
+  const r = parseInt(s.reps, 10) || 0;
+  const d = parseDec(s.distance);
+  const sp = parseDec(s.speed);
+  const duration_seconds =
+    type === 'distance_speed'
+      ? Math.round(parseClockOrMinutesToMinutes(s.duration) * 60)
+      : type === 'duration'
+        ? Math.round(parseDec(s.duration))
+        : 0;
+
+  return {
+    weight: type === 'weighted_reps' || type === 'bodyweight_reps' ? w : 0,
+    reps: type === 'weighted_reps' || type === 'bodyweight_reps' || type === 'reps_only' ? r : 0,
+    distance_km: type === 'distance_speed' ? d : 0,
+    speed_kmh: type === 'distance_speed' ? sp : 0,
+    duration_seconds,
+    bodyweight_kg:
+      type === 'bodyweight_reps' ? (s.bodyweightKg ?? fallbackBwKg ?? null) : null,
+  };
 };
 
-const isBetterRecord = (
-  newWeight: number,
-  newReps: number,
-  basePr: { weight: number; reps: number } | null
-): boolean => {
-  if (newWeight <= 0 && newReps <= 0) return false;
-  if (!basePr) return true;
+const buildWorkoutSetRow = (
+  se: SelectedExercise,
+  s: SetEntry,
+  exIdx: number,
+  wId: string,
+  uid: string,
+  fallbackBwKg: number | null
+) => {
+  const type = resolveTrackingType(se.exercise);
+  const m = setEntryToMetrics(s, type, fallbackBwKg);
+  return {
+    workout_id: wId,
+    exercise_id: se.exercise.id,
+    user_id: uid,
+    set_number: s.set_number,
+    weight: m.weight ?? 0,
+    reps: m.reps ?? 0,
+    distance_km: m.distance_km ?? 0,
+    speed_kmh: m.speed_kmh ?? 0,
+    duration_seconds: m.duration_seconds ?? 0,
+    bodyweight_kg: m.bodyweight_kg ?? null,
+    exercise_order: exIdx,
+  };
+};
 
-  if (newWeight > 0 && basePr.weight > 0) {
-    if (newWeight > basePr.weight) return true;
-    if (newWeight === basePr.weight && newReps > basePr.reps) return true;
-    return false;
+const insertWorkoutSetsResilient = async (rows: any[]) => {
+  const { error } = await supabase.from('workout_sets').insert(rows);
+  if (error && isMissingColumnError(error)) {
+    const needsExtendedColumns = rows.some(
+      (r) => (r.distance_km || 0) > 0 || (r.speed_kmh || 0) > 0 || (r.duration_seconds || 0) > 0
+    );
+    if (needsExtendedColumns) {
+      return {
+        error: new Error(
+          'Database migration required to save cardio or timed sets. Run supabase_exercise_types_migration.sql in your Supabase SQL Editor.'
+        ),
+      };
+    }
+
+    const legacyRows = rows.map(
+      ({ workout_id, exercise_id, user_id, set_number, weight, reps, exercise_order }) => ({
+        workout_id,
+        exercise_id,
+        user_id,
+        set_number,
+        weight,
+        reps,
+        exercise_order,
+      })
+    );
+    return supabase.from('workout_sets').insert(legacyRows);
   }
-
-  if (newWeight > 0 && basePr.weight === 0) return true;
-  if (newWeight === 0 && basePr.weight > 0) return false;
-
-  // Both bodyweight (weight = 0)
-  return newReps > basePr.reps;
+  return { error };
 };
 
 const fetchExercisePR = async (
   exercise: Exercise,
   uid: string,
   excludeWorkoutId?: string | null
-): Promise<{ weight: number; reps: number } | null> => {
+): Promise<PersonalRecord | null> => {
   try {
+    const type = resolveTrackingType(exercise);
     const { data: matchingExercises } = await supabase
       .from('exercises')
       .select('id')
@@ -90,7 +187,7 @@ const fetchExercisePR = async (
 
     let query = supabase
       .from('workout_sets')
-      .select('weight, reps')
+      .select('*')
       .eq('user_id', uid)
       .in('exercise_id', exIds);
 
@@ -98,24 +195,27 @@ const fetchExercisePR = async (
       query = query.neq('workout_id', excludeWorkoutId);
     }
 
-    const { data: bestSets, error } = await query
-      .order('weight', { ascending: false })
-      .order('reps', { ascending: false })
-      .limit(1);
+    const { data: allSets, error } = await query;
 
     if (error) {
       console.error('Error fetching PR:', error.message);
       return null;
     }
 
-    if (bestSets && bestSets.length > 0) {
-      const w = Number(bestSets[0].weight) || 0;
-      const r = Number(bestSets[0].reps) || 0;
-      if (w > 0 || r > 0) {
-        return { weight: w, reps: r };
+    let best: PersonalRecord | null = null;
+    for (const row of allSets || []) {
+      const candidate: PersonalRecord = {
+        weight: Number(row.weight) || 0,
+        reps: Number(row.reps) || 0,
+        distance_km: Number(row.distance_km) || 0,
+        speed_kmh: Number(row.speed_kmh) || 0,
+        duration_seconds: Number(row.duration_seconds) || 0,
+      };
+      if (isBetterRecordForType(candidate, best, type)) {
+        best = candidate;
       }
     }
-    return null;
+    return best;
   } catch (err: any) {
     console.error('Failed to fetch exercise PR:', err);
     return null;
@@ -123,6 +223,7 @@ const fetchExercisePR = async (
 };
 
 const STANDARD_WEIGHTS = ['0', '2.5', '5', '7.5', '10', '12.5', '15', '17.5', '20', '22.5', '25', '30', '35', '40', '45', '50', '60', '70', '80', '90', '100', '120', '140', '160', '180', '200'];
+const STANDARD_DURATIONS = ['15', '30', '45', '60', '90', '120', '150', '180', '240', '300'];
 
 const DEFAULT_GYM: string[] = [
   'Bench Press', 'Squat', 'Deadlift', 'Overhead Press',
@@ -150,8 +251,9 @@ export default function WorkoutScreen() {
   const [selectedExercises, setSelectedExercises] = useState<SelectedExercise[]>([]);
   const [showExerciseModal, setShowExerciseModal] = useState(false);
   const [exerciseSearchQuery, setExerciseSearchQuery] = useState('');
-  const [showWeightPickerModal, setShowWeightPickerModal] = useState(false);
+  const [pickerMode, setPickerMode] = useState<'weight' | 'duration' | null>(null);
   const [pickerTarget, setPickerTarget] = useState<{ exIdx: number; setIdx: number } | null>(null);
+  const [userBodyweightKg, setUserBodyweightKg] = useState<number | null>(null);
 
   const [isLoading, setIsLoading] = useState(false);
   const [userId, setUserId] = useState<string | null>(null);
@@ -163,21 +265,53 @@ export default function WorkoutScreen() {
     duration: string;
     totalSets: number;
     totalVolume: number;
+    totalReps: number;
+    totalDistanceKm: number;
+    totalDurationSec: number;
     exerciseCount: number;
     newPRs: string[];
     startTime: string;
     exercises: Array<{
       name: string;
-      sets: Array<{ set_number: number; weight: number; reps: number; loggedAt?: string }>;
+      trackingType: TrackingType;
+      sets: Array<{
+        set_number: number;
+        weight: number;
+        reps: number;
+        distance_km: number;
+        speed_kmh: number;
+        duration_seconds: number;
+        loggedAt?: string;
+      }>;
     }>;
   } | null>(null);
   const [isFinished, setIsFinished] = useState(false);
+
+  const fetchLatestBodyweight = async (uid: string): Promise<number | null> => {
+    try {
+      const { data } = await supabase
+        .from('weight_logs')
+        .select('weight')
+        .eq('user_id', uid)
+        .order('logged_at', { ascending: false })
+        .limit(1);
+      if (data && data.length > 0 && Number(data[0].weight) > 0) {
+        const bw = Number(data[0].weight);
+        setUserBodyweightKg(bw);
+        return bw;
+      }
+    } catch (e) {
+      console.error('Failed to fetch bodyweight:', e);
+    }
+    return null;
+  };
 
   useEffect(() => {
     const init = async () => {
       const { data: { user } } = await supabase.auth.getUser();
       if (user) {
         setUserId(user.id);
+        fetchLatestBodyweight(user.id);
         if (!editWorkoutId) {
           await startWorkoutSession(user.id);
         }
@@ -226,14 +360,45 @@ export default function WorkoutScreen() {
         const exerciseMap = new Map<string, SelectedExercise>();
         for (const s of sets) {
           const ex: Exercise = s.exercises;
+          if (!ex) continue;
+          const type = resolveTrackingType(ex);
+          const distNum = Number(s.distance_km) || 0;
+          const speedNum = Number(s.speed_kmh) || 0;
+          const durSec = Number(s.duration_seconds) || 0;
+          const hasLegacyStrengthValues =
+            (type === 'distance_speed' || type === 'duration') &&
+            distNum === 0 &&
+            speedNum === 0 &&
+            durSec === 0 &&
+            ((Number(s.weight) || 0) > 0 || (Number(s.reps) || 0) > 0);
+
           if (!exerciseMap.has(ex.id)) {
             exerciseMap.set(ex.id, { exercise: ex, sets: [], pr: null });
           }
+
+          let cardioEditedFields: CardioField[] | undefined;
+          if (type === 'distance_speed') {
+            if (distNum > 0 && speedNum > 0) cardioEditedFields = ['distance', 'speed'];
+            else if (distNum > 0 && durSec > 0) cardioEditedFields = ['distance', 'duration'];
+            else if (speedNum > 0 && durSec > 0) cardioEditedFields = ['speed', 'duration'];
+          }
+
           exerciseMap.get(ex.id)!.sets.push({
             set_number: s.set_number,
-            weight: String(s.weight ?? ''),
-            reps: String(s.reps ?? ''),
-            logged: true,
+            weight: s.weight != null && Number(s.weight) > 0 ? String(s.weight) : (type === 'weighted_reps' ? String(s.weight ?? '') : ''),
+            reps: s.reps != null && Number(s.reps) > 0 ? String(s.reps) : '',
+            distance: formatDecimalCompact(distNum),
+            speed: formatDecimalCompact(speedNum),
+            duration:
+              type === 'distance_speed'
+                ? formatMinutesAsClock(durSec / 60)
+                : durSec > 0
+                  ? String(durSec)
+                  : '',
+            cardioEditedFields,
+            bodyweightKg: s.bodyweight_kg != null ? Number(s.bodyweight_kg) : null,
+            legacyNote: hasLegacyStrengthValues ? `Old log: ${s.weight ?? 0} / ${s.reps ?? 0}` : undefined,
+            logged: !hasLegacyStrengthValues,
             loggedAt: s.created_at,
           });
         }
@@ -296,7 +461,8 @@ export default function WorkoutScreen() {
             .order('id', { ascending: false })
             .limit(15);
             
-          let historicalSets: SetEntry[] = [{ set_number: 1, weight: '', reps: '', logged: false }];
+          const exType = resolveTrackingType(ex);
+          let historicalSets: SetEntry[] = [createEmptySet(1)];
           
           if (recentSets && recentSets.length > 0) {
             const latestWorkoutId = recentSets[0].workout_id;
@@ -304,12 +470,17 @@ export default function WorkoutScreen() {
             
             if (setsForLatestWorkout.length > 0) {
               historicalSets = setsForLatestWorkout.map((s, i) => ({
-                set_number: i + 1,
-                weight: '',
-                reps: '',
-                prevWeight: String(s.weight ?? ''),
-                prevReps: String(s.reps ?? ''),
-                logged: false,
+                ...createEmptySet(i + 1),
+                prevWeight: s.weight ? String(s.weight) : '',
+                prevReps: s.reps ? String(s.reps) : '',
+                prevDistance: formatDecimalCompact(Number(s.distance_km) || 0),
+                prevSpeed: formatDecimalCompact(Number(s.speed_kmh) || 0),
+                prevDuration:
+                  exType === 'distance_speed'
+                    ? formatMinutesAsClock((Number(s.duration_seconds) || 0) / 60)
+                    : Number(s.duration_seconds) > 0
+                      ? String(s.duration_seconds)
+                      : '',
               }));
             }
           }
@@ -380,10 +551,27 @@ export default function WorkoutScreen() {
         }
       }
       if (allData.length === 0) {
-        const rowsGym = DEFAULT_GYM.map(name => ({ user_id: uid, name, category: 'Gym' }));
-        const rowsCali = DEFAULT_CALISTHENICS.map(name => ({ user_id: uid, name, category: 'Calisthenics' }));
+        const rowsGym = DEFAULT_GYM.map(name => ({
+          user_id: uid,
+          name,
+          category: 'Gym',
+          tracking_type: resolveTrackingType({ name, category: 'Gym' }),
+          bw_multiplier: resolveBwMultiplier({ name, category: 'Gym' }),
+        }));
+        const rowsCali = DEFAULT_CALISTHENICS.map(name => ({
+          user_id: uid,
+          name,
+          category: 'Calisthenics',
+          tracking_type: resolveTrackingType({ name, category: 'Calisthenics' }),
+          bw_multiplier: resolveBwMultiplier({ name, category: 'Calisthenics' }),
+        }));
         const rows = [...rowsGym, ...rowsCali];
-        const { data: inserted } = await supabase.from('exercises').insert(rows).select('*');
+        let { data: inserted, error: seedErr } = await supabase.from('exercises').insert(rows).select('*');
+        if (seedErr && isMissingColumnError(seedErr)) {
+          const legacyRows = rows.map(({ user_id, name, category }) => ({ user_id, name, category }));
+          const fallback = await supabase.from('exercises').insert(legacyRows).select('*');
+          inserted = fallback.data;
+        }
         
         // Deduplicate inserted just in case
         const uniqueMap = new Map<string, Exercise>();
@@ -430,12 +618,12 @@ export default function WorkoutScreen() {
     try {
       // Fetch historical PR for this exercise
       const pr = await fetchExercisePR(ex, uid);
+      const exType = resolveTrackingType(ex);
 
-      // Automatically generate 2 standard sets by default
-      const initialSets: SetEntry[] = [
-        { set_number: 1, weight: '', reps: '', logged: false },
-        { set_number: 2, weight: '', reps: '', logged: false }
-      ];
+      const initialSets: SetEntry[] =
+        exType === 'distance_speed'
+          ? [createEmptySet(1)]
+          : [createEmptySet(1), createEmptySet(2)];
 
       setSelectedExercises(prev => [...prev, {
         exercise: ex,
@@ -449,7 +637,12 @@ export default function WorkoutScreen() {
     }
   };
 
-  const updateSet = (exerciseIdx: number, setIdx: number, field: 'weight' | 'reps', value: string) => {
+  const updateSet = (
+    exerciseIdx: number,
+    setIdx: number,
+    field: 'weight' | 'reps' | 'distance' | 'speed' | 'duration',
+    value: string
+  ) => {
     setSelectedExercises(prev => {
       const next = [...prev];
       const sets = [...next[exerciseIdx].sets];
@@ -459,11 +652,35 @@ export default function WorkoutScreen() {
     });
   };
 
+  const updateCardioSet = (exerciseIdx: number, setIdx: number, field: CardioField, value: string) => {
+    setSelectedExercises(prev => {
+      const next = [...prev];
+      const sets = [...next[exerciseIdx].sets];
+      const current = sets[setIdx];
+      const result = recomputeCardioFields(
+        { distance: current.distance, speed: current.speed, duration: current.duration },
+        field,
+        value,
+        current.cardioEditedFields || []
+      );
+      sets[setIdx] = {
+        ...current,
+        distance: result.distance,
+        speed: result.speed,
+        duration: result.duration,
+        cardioEditedFields: result.editedFields,
+        cardioAutoField: result.autoField,
+      };
+      next[exerciseIdx] = { ...next[exerciseIdx], sets };
+      return next;
+    });
+  };
+
   const addSet = (exerciseIdx: number) => {
     setSelectedExercises(prev => {
       const next = [...prev];
       const sets = [...next[exerciseIdx].sets];
-      sets.push({ set_number: sets.length + 1, weight: '', reps: '', logged: false });
+      sets.push(createEmptySet(sets.length + 1));
       next[exerciseIdx] = { ...next[exerciseIdx], sets };
       return next;
     });
@@ -484,17 +701,31 @@ export default function WorkoutScreen() {
   };
 
   const logSet = (exerciseIdx: number, setIdx: number) => {
-    const set = selectedExercises[exerciseIdx].sets[setIdx];
-    const w = parseFloat(set.weight) || 0;
-    const r = parseInt(set.reps) || 0;
-    if (w === 0 && r === 0) {
-      Alert.alert('Missing Data', 'Please enter weight or reps before logging this set.');
+    const se = selectedExercises[exerciseIdx];
+    const type = resolveTrackingType(se.exercise);
+    const set = se.sets[setIdx];
+    const metrics = setEntryToMetrics(set, type, userBodyweightKg);
+    if (!hasSetDataForType(metrics, type)) {
+      const missingMsg =
+        type === 'distance_speed'
+          ? 'Please enter at least 2 values (distance, speed, or time) before logging.'
+          : type === 'duration'
+            ? 'Please enter a duration in seconds before logging.'
+            : type === 'reps_only'
+              ? 'Please enter the number of reps before logging this set.'
+              : 'Please enter weight or reps before logging this set.';
+      Alert.alert('Missing Data', missingMsg);
       return;
     }
     setSelectedExercises(prev => {
       const next = [...prev];
       const sets = [...next[exerciseIdx].sets];
-      sets[setIdx] = { ...sets[setIdx], logged: true, loggedAt: new Date().toISOString() };
+      sets[setIdx] = {
+        ...sets[setIdx],
+        bodyweightKg: type === 'bodyweight_reps' ? (sets[setIdx].bodyweightKg ?? userBodyweightKg) : sets[setIdx].bodyweightKg,
+        logged: true,
+        loggedAt: new Date().toISOString(),
+      };
       next[exerciseIdx] = { ...next[exerciseIdx], sets };
       return next;
     });
@@ -509,19 +740,11 @@ export default function WorkoutScreen() {
     const setsToSave: any[] = [];
     for (let exIdx = 0; exIdx < selectedExercises.length; exIdx++) {
       const se = selectedExercises[exIdx];
+      const type = resolveTrackingType(se.exercise);
       for (const s of se.sets) {
-        const w = parseFloat(s.weight) || 0;
-        const r = parseInt(s.reps) || 0;
-        if (s.logged && (w > 0 || r > 0)) {
-          setsToSave.push({
-            workout_id: workoutId,
-            exercise_id: se.exercise.id,
-            user_id: userId,
-            set_number: s.set_number,
-            weight: w,
-            reps: r,
-            exercise_order: exIdx,
-          });
+        const metrics = setEntryToMetrics(s, type, userBodyweightKg);
+        if (s.logged && hasSetDataForType(metrics, type)) {
+          setsToSave.push(buildWorkoutSetRow(se, s, exIdx, workoutId, userId, userBodyweightKg));
         }
       }
     }
@@ -544,7 +767,7 @@ export default function WorkoutScreen() {
         if (deleteErr) throw deleteErr;
       }
 
-      const { error: insertErr } = await supabase.from('workout_sets').insert(setsToSave);
+      const { error: insertErr } = await insertWorkoutSetsResilient(setsToSave);
       if (insertErr) throw insertErr;
       
       const updatePayload: any = { start_time: workoutDate.toISOString() };
@@ -574,25 +797,17 @@ export default function WorkoutScreen() {
       const allSets: any[] = [];
       for (let exIdx = 0; exIdx < selectedExercises.length; exIdx++) {
         const se = selectedExercises[exIdx];
+        const type = resolveTrackingType(se.exercise);
         for (const s of se.sets) {
-          const w = parseFloat(s.weight) || 0;
-          const r = parseInt(s.reps) || 0;
-          if (w > 0 || r > 0) {
-            allSets.push({
-              workout_id: workoutId,
-              exercise_id: se.exercise.id,
-              user_id: userId,
-              set_number: s.set_number,
-              weight: w,
-              reps: r,
-              exercise_order: exIdx,
-            });
+          const metrics = setEntryToMetrics(s, type, userBodyweightKg);
+          if (hasSetDataForType(metrics, type)) {
+            allSets.push(buildWorkoutSetRow(se, s, exIdx, workoutId, userId, userBodyweightKg));
           }
         }
       }
 
       if (allSets.length === 0) {
-        Alert.alert('No Sets Logged', 'Please enter weight or reps for your sets before finishing.');
+        Alert.alert('No Sets Logged', 'Please log your set metrics before finishing.');
         setIsLoading(false);
         return;
       }
@@ -605,7 +820,7 @@ export default function WorkoutScreen() {
           .eq('workout_id', editWorkoutId);
         if (deleteErr) throw deleteErr;
 
-        const { error: insertErr } = await supabase.from('workout_sets').insert(allSets);
+        const { error: insertErr } = await insertWorkoutSetsResilient(allSets);
         if (insertErr) throw insertErr;
 
         await supabase
@@ -618,7 +833,7 @@ export default function WorkoutScreen() {
       }
 
       // NEW WORKOUT MODE
-      const { error } = await supabase.from('workout_sets').insert(allSets);
+      const { error } = await insertWorkoutSetsResilient(allSets);
       if (error) throw error;
 
       const { error: updateErr } = await supabase
@@ -627,47 +842,82 @@ export default function WorkoutScreen() {
         .eq('id', workoutId);
       if (updateErr) throw updateErr;
 
-      // Compute new PRs
+      // Compute new PRs & aggregated totals across all tracking types
       const newPRs: string[] = [];
-      for (const se of selectedExercises) {
-        let bestInWorkout: { weight: number; reps: number } | null = null;
+      let totalVolume = 0;
+      let totalReps = 0;
+      let totalDistanceKm = 0;
+      let totalDurationSec = 0;
+
+      const exerciseBreakdown = selectedExercises.map(se => {
+        const type = resolveTrackingType(se.exercise);
+        let bestInWorkout: PersonalRecord | null = null;
+        const validSets: Array<{
+          set_number: number;
+          weight: number;
+          reps: number;
+          distance_km: number;
+          speed_kmh: number;
+          duration_seconds: number;
+          loggedAt?: string;
+        }> = [];
+
         for (const s of se.sets) {
-          const w = parseFloat(s.weight) || 0;
-          const r = parseInt(s.reps) || 0;
-          if (w <= 0 && r <= 0) continue;
-          if (!bestInWorkout || isBetterRecord(w, r, bestInWorkout)) {
-            bestInWorkout = { weight: w, reps: r };
+          const m = setEntryToMetrics(s, type, userBodyweightKg);
+          if (!hasSetDataForType(m, type)) continue;
+
+          totalVolume += getSetVolumeKg(m, se.exercise, userBodyweightKg);
+          totalReps += Number(m.reps) || 0;
+          totalDistanceKm += Number(m.distance_km) || 0;
+          totalDurationSec += Number(m.duration_seconds) || 0;
+
+          const candidate: PersonalRecord = {
+            weight: Number(m.weight) || 0,
+            reps: Number(m.reps) || 0,
+            distance_km: Number(m.distance_km) || 0,
+            speed_kmh: Number(m.speed_kmh) || 0,
+            duration_seconds: Number(m.duration_seconds) || 0,
+          };
+
+          if (!bestInWorkout || isBetterRecordForType(candidate, bestInWorkout, type)) {
+            bestInWorkout = candidate;
           }
+
+          validSets.push({
+            set_number: s.set_number,
+            weight: candidate.weight,
+            reps: candidate.reps,
+            distance_km: candidate.distance_km,
+            speed_kmh: candidate.speed_kmh,
+            duration_seconds: candidate.duration_seconds,
+            loggedAt: s.loggedAt,
+          });
         }
 
-        if (bestInWorkout && isBetterRecord(bestInWorkout.weight, bestInWorkout.reps, se.pr)) {
-          const prDetail = formatPRDisplay(bestInWorkout);
+        if (bestInWorkout && isBetterRecordForType(bestInWorkout, se.pr, type)) {
+          const prDetail = formatPRDisplayForType(bestInWorkout, type);
           const prLabel = `${se.exercise.name} (${prDetail})`;
           if (!newPRs.includes(prLabel)) {
             newPRs.push(prLabel);
           }
         }
-      }
 
-      const totalVolume = allSets.reduce((sum, s) => sum + (s.weight * s.reps), 0);
+        return {
+          name: se.exercise.name,
+          trackingType: type,
+          sets: validSets,
+        };
+      }).filter(e => e.sets.length > 0);
+
       const uniqueExercises = new Set(allSets.map(s => s.exercise_id));
-
-      const exerciseBreakdown = selectedExercises.map(se => ({
-        name: se.exercise.name,
-        sets: se.sets
-          .filter(s => (parseFloat(s.weight) || 0) > 0 || (parseInt(s.reps) || 0) > 0)
-          .map(s => ({
-            set_number: s.set_number,
-            weight: parseFloat(s.weight) || 0,
-            reps: parseInt(s.reps) || 0,
-            loggedAt: s.loggedAt,
-          })),
-      })).filter(e => e.sets.length > 0);
 
       setSummaryData({
         duration: '--',
         totalSets: allSets.length,
-        totalVolume,
+        totalVolume: Math.round(totalVolume),
+        totalReps,
+        totalDistanceKm: Number(totalDistanceKm.toFixed(2)),
+        totalDurationSec,
         exerciseCount: uniqueExercises.size,
         newPRs,
         startTime: new Date().toISOString(),
@@ -812,10 +1062,43 @@ export default function WorkoutScreen() {
               <Text style={styles.summaryStatLabel}>Total Sets</Text>
             </View>
             <View style={styles.summaryStat}>
-              <Text style={styles.summaryStatValue}>{summaryData.totalVolume.toLocaleString()} kg</Text>
-              <Text style={styles.summaryStatLabel}>Total Volume</Text>
+              <Text style={styles.summaryStatValue}>
+                {summaryData.totalVolume > 0
+                  ? `${summaryData.totalVolume.toLocaleString()} kg`
+                  : summaryData.totalDistanceKm > 0
+                    ? `${summaryData.totalDistanceKm} km`
+                    : summaryData.totalDurationSec > 0
+                      ? formatDurationSeconds(summaryData.totalDurationSec)
+                      : `${summaryData.totalReps}`}
+              </Text>
+              <Text style={styles.summaryStatLabel}>
+                {summaryData.totalVolume > 0
+                  ? 'Total Volume'
+                  : summaryData.totalDistanceKm > 0
+                    ? 'Total Distance'
+                    : summaryData.totalDurationSec > 0
+                      ? 'Total Time'
+                      : 'Total Reps'}
+              </Text>
             </View>
           </View>
+
+          {(summaryData.totalVolume > 0 && (summaryData.totalDistanceKm > 0 || summaryData.totalDurationSec > 0)) && (
+            <View style={styles.summaryStatsRow}>
+              {summaryData.totalDistanceKm > 0 && (
+                <View style={styles.summaryStat}>
+                  <Text style={styles.summaryStatValue}>{summaryData.totalDistanceKm} km</Text>
+                  <Text style={styles.summaryStatLabel}>Total Distance</Text>
+                </View>
+              )}
+              {summaryData.totalDurationSec > 0 && (
+                <View style={styles.summaryStat}>
+                  <Text style={styles.summaryStatValue}>{formatDurationSeconds(summaryData.totalDurationSec)}</Text>
+                  <Text style={styles.summaryStatLabel}>Active Cardio / Timed</Text>
+                </View>
+              )}
+            </View>
+          )}
 
           {summaryData.newPRs.length > 0 && (
             <View style={styles.prSection}>
@@ -835,27 +1118,81 @@ export default function WorkoutScreen() {
               {summaryData.exercises.map((ex, exIdx) => (
                 <View key={exIdx} style={styles.exerciseSummaryCard}>
                   <Text style={styles.exerciseSummaryName}>📌 {ex.name}</Text>
-                  {/* Table Header */}
-                  <View style={styles.exerciseSummaryHeaderRow}>
-                    <Text style={[styles.exerciseSummaryHeaderCell, { flex: 0.5 }]}>SET</Text>
-                    <Text style={[styles.exerciseSummaryHeaderCell, { flex: 1 }]}>WEIGHT</Text>
-                    <Text style={[styles.exerciseSummaryHeaderCell, { flex: 0.8 }]}>REPS</Text>
-                    <Text style={[styles.exerciseSummaryHeaderCell, { flex: 1 }]}>TIME</Text>
-                  </View>
-                  {/* Set Rows */}
-                  {ex.sets.map((s, sIdx) => (
-                    <View key={sIdx} style={[
-                      styles.setDetailRow,
-                      sIdx % 2 === 0 && styles.setDetailRowAlt
-                    ]}>
-                      <Text style={[styles.setDetailCell, { flex: 0.5 }]}>{s.set_number}</Text>
-                      <Text style={[styles.setDetailCell, { flex: 1 }]}>{s.weight} kg</Text>
-                      <Text style={[styles.setDetailCell, { flex: 0.8 }]}>{s.reps}</Text>
-                      <Text style={[styles.setDetailCellMuted, { flex: 1 }]}>
-                        {s.loggedAt ? formatLogTime(s.loggedAt) : '—'}
-                      </Text>
-                    </View>
-                  ))}
+                  {ex.trackingType === 'distance_speed' ? (
+                    <>
+                      <View style={styles.exerciseSummaryHeaderRow}>
+                        <Text style={[styles.exerciseSummaryHeaderCell, { flex: 0.45 }]}>SET</Text>
+                        <Text style={[styles.exerciseSummaryHeaderCell, { flex: 1 }]}>DIST</Text>
+                        <Text style={[styles.exerciseSummaryHeaderCell, { flex: 1 }]}>SPEED</Text>
+                        <Text style={[styles.exerciseSummaryHeaderCell, { flex: 0.9 }]}>TIME</Text>
+                      </View>
+                      {ex.sets.map((s, sIdx) => (
+                        <View key={sIdx} style={[styles.setDetailRow, sIdx % 2 === 0 && styles.setDetailRowAlt]}>
+                          <Text style={[styles.setDetailCell, { flex: 0.45 }]}>{s.set_number}</Text>
+                          <Text style={[styles.setDetailCell, { flex: 1 }]}>{formatDecimalCompact(s.distance_km) || '0'} km</Text>
+                          <Text style={[styles.setDetailCell, { flex: 1 }]}>{formatDecimalCompact(s.speed_kmh) || '0'} km/h</Text>
+                          <Text style={[styles.setDetailCell, { flex: 0.9 }]}>{formatDurationSeconds(s.duration_seconds)}</Text>
+                        </View>
+                      ))}
+                    </>
+                  ) : ex.trackingType === 'duration' ? (
+                    <>
+                      <View style={styles.exerciseSummaryHeaderRow}>
+                        <Text style={[styles.exerciseSummaryHeaderCell, { flex: 0.5 }]}>SET</Text>
+                        <Text style={[styles.exerciseSummaryHeaderCell, { flex: 1.5 }]}>DURATION</Text>
+                        <Text style={[styles.exerciseSummaryHeaderCell, { flex: 1 }]}>LOGGED</Text>
+                      </View>
+                      {ex.sets.map((s, sIdx) => (
+                        <View key={sIdx} style={[styles.setDetailRow, sIdx % 2 === 0 && styles.setDetailRowAlt]}>
+                          <Text style={[styles.setDetailCell, { flex: 0.5 }]}>{s.set_number}</Text>
+                          <Text style={[styles.setDetailCell, { flex: 1.5 }]}>{formatDurationSeconds(s.duration_seconds)}</Text>
+                          <Text style={[styles.setDetailCellMuted, { flex: 1 }]}>
+                            {s.loggedAt ? formatLogTime(s.loggedAt) : '—'}
+                          </Text>
+                        </View>
+                      ))}
+                    </>
+                  ) : ex.trackingType === 'reps_only' ? (
+                    <>
+                      <View style={styles.exerciseSummaryHeaderRow}>
+                        <Text style={[styles.exerciseSummaryHeaderCell, { flex: 0.5 }]}>SET</Text>
+                        <Text style={[styles.exerciseSummaryHeaderCell, { flex: 1.5 }]}>REPS</Text>
+                        <Text style={[styles.exerciseSummaryHeaderCell, { flex: 1 }]}>TIME</Text>
+                      </View>
+                      {ex.sets.map((s, sIdx) => (
+                        <View key={sIdx} style={[styles.setDetailRow, sIdx % 2 === 0 && styles.setDetailRowAlt]}>
+                          <Text style={[styles.setDetailCell, { flex: 0.5 }]}>{s.set_number}</Text>
+                          <Text style={[styles.setDetailCell, { flex: 1.5 }]}>{s.reps} reps</Text>
+                          <Text style={[styles.setDetailCellMuted, { flex: 1 }]}>
+                            {s.loggedAt ? formatLogTime(s.loggedAt) : '—'}
+                          </Text>
+                        </View>
+                      ))}
+                    </>
+                  ) : (
+                    <>
+                      <View style={styles.exerciseSummaryHeaderRow}>
+                        <Text style={[styles.exerciseSummaryHeaderCell, { flex: 0.5 }]}>SET</Text>
+                        <Text style={[styles.exerciseSummaryHeaderCell, { flex: 1 }]}>WEIGHT</Text>
+                        <Text style={[styles.exerciseSummaryHeaderCell, { flex: 0.8 }]}>REPS</Text>
+                        <Text style={[styles.exerciseSummaryHeaderCell, { flex: 1 }]}>TIME</Text>
+                      </View>
+                      {ex.sets.map((s, sIdx) => (
+                        <View key={sIdx} style={[styles.setDetailRow, sIdx % 2 === 0 && styles.setDetailRowAlt]}>
+                          <Text style={[styles.setDetailCell, { flex: 0.5 }]}>{s.set_number}</Text>
+                          <Text style={[styles.setDetailCell, { flex: 1 }]}>
+                            {ex.trackingType === 'bodyweight_reps'
+                              ? (s.weight > 0 ? `BW+${s.weight} kg` : 'BW')
+                              : `${s.weight} kg`}
+                          </Text>
+                          <Text style={[styles.setDetailCell, { flex: 0.8 }]}>{s.reps}</Text>
+                          <Text style={[styles.setDetailCellMuted, { flex: 1 }]}>
+                            {s.loggedAt ? formatLogTime(s.loggedAt) : '—'}
+                          </Text>
+                        </View>
+                      ))}
+                    </>
+                  )}
                 </View>
               ))}
             </View>
@@ -906,7 +1243,7 @@ export default function WorkoutScreen() {
       <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
         <View style={styles.sessionHeader}>
           <Text style={styles.categoryTitle}>Workout Session</Text>
-          <Text style={styles.categorySub}>Log your weights and reps below</Text>
+          <Text style={styles.categorySub}>Log your sets, cardio distance/speed, or timed holds below</Text>
         </View>
 
         {selectedExercises.length === 0 && (
@@ -919,19 +1256,28 @@ export default function WorkoutScreen() {
         )}
 
         {selectedExercises.map((se, exIdx) => {
+          const exType = resolveTrackingType(se.exercise);
+          const bwMult = exType === 'bodyweight_reps' ? resolveBwMultiplier(se.exercise) : null;
+
           // Find best logged set in current session
-          let bestLogged: { weight: number; reps: number } | null = null;
+          let bestLogged: PersonalRecord | null = null;
           for (const s of se.sets) {
             if (!s.logged) continue;
-            const w = parseFloat(s.weight) || 0;
-            const r = parseInt(s.reps) || 0;
-            if (w <= 0 && r <= 0) continue;
-            if (!bestLogged || isBetterRecord(w, r, bestLogged)) {
-              bestLogged = { weight: w, reps: r };
+            const m = setEntryToMetrics(s, exType, userBodyweightKg);
+            if (!hasSetDataForType(m, exType)) continue;
+            const candidate: PersonalRecord = {
+              weight: Number(m.weight) || 0,
+              reps: Number(m.reps) || 0,
+              distance_km: Number(m.distance_km) || 0,
+              speed_kmh: Number(m.speed_kmh) || 0,
+              duration_seconds: Number(m.duration_seconds) || 0,
+            };
+            if (!bestLogged || isBetterRecordForType(candidate, bestLogged, exType)) {
+              bestLogged = candidate;
             }
           }
 
-          const hasNewPR = bestLogged && isBetterRecord(bestLogged.weight, bestLogged.reps, se.pr);
+          const hasNewPR = bestLogged && isBetterRecordForType(bestLogged, se.pr, exType);
           const displayPR = hasNewPR ? bestLogged : se.pr;
 
           return (
@@ -939,17 +1285,24 @@ export default function WorkoutScreen() {
               {/* Card Header with PR and Delete */}
               <View style={styles.cardHeader}>
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.exerciseTitle}>{se.exercise.name}</Text>
+                  <Text style={styles.exerciseTitle}>{getExerciseEmoji(se.exercise)} {se.exercise.name}</Text>
+                  {exType === 'bodyweight_reps' && bwMult !== null && (
+                    <Text style={{ color: '#888888', fontSize: 11, marginBottom: 6 }}>
+                      {userBodyweightKg
+                        ? `BW factor ${bwMult}× (~${Number((userBodyweightKg * bwMult).toFixed(1))} kg of ${userBodyweightKg} kg BW)`
+                        : `BW factor ${bwMult}× (log weight on Weight tab for BW volume)`}
+                    </Text>
+                  )}
                   {hasNewPR ? (
                     <View style={[styles.prBadge, styles.prBadgeNew]}>
                       <Text style={styles.prBadgeNewText}>
-                        🏆 New PR: {formatPRDisplay(displayPR!)}
+                        🏆 New PR: {formatPRDisplayForType(displayPR!, exType)}
                       </Text>
                     </View>
                   ) : displayPR ? (
                     <View style={styles.prBadge}>
                       <Text style={styles.prBadgeText}>
-                        🏆 PR: {formatPRDisplay(displayPR)}
+                        🏆 PR: {formatPRDisplayForType(displayPR, exType)}
                       </Text>
                     </View>
                   ) : (
@@ -962,94 +1315,225 @@ export default function WorkoutScreen() {
               </View>
 
               {/* Set Table Headers */}
-              <View style={styles.tableHeaderRow}>
-                <Text style={[styles.headerCell, { flex: 0.6 }]}>SET</Text>
-                <Text style={[styles.headerCell, { flex: 2 }]}>WEIGHT (KG)</Text>
-                <Text style={[styles.headerCell, { flex: 1.2 }]}>REPS</Text>
-                <Text style={[styles.headerCell, { width: 54 }]}>LOG</Text>
-                <View style={{ width: 28 }} />
-              </View>
+              {exType === 'distance_speed' ? (
+                <>
+                  <Text style={{ color: '#00FFFF', fontSize: 11, marginBottom: 8, opacity: 0.85 }}>
+                    Enter any 2 (Distance, Speed, Time) — the 3rd auto-calculates
+                  </Text>
+                  <View style={styles.tableHeaderRow}>
+                    <Text style={[styles.headerCell, { flex: 0.38 }]}>SET</Text>
+                    <Text style={[styles.headerCell, { flex: 1 }]}>DIST{'\n'}(km)</Text>
+                    <Text style={[styles.headerCell, { flex: 1 }]}>SPEED{'\n'}(km/h)</Text>
+                    <Text style={[styles.headerCell, { flex: 1 }]}>TIME{'\n'}(m:ss)</Text>
+                    <Text style={[styles.headerCell, { width: 46 }]}>LOG</Text>
+                    <View style={{ width: 24 }} />
+                  </View>
+                </>
+              ) : exType === 'duration' ? (
+                <View style={styles.tableHeaderRow}>
+                  <Text style={[styles.headerCell, { flex: 0.6 }]}>SET</Text>
+                  <Text style={[styles.headerCell, { flex: 2.8 }]}>DURATION (SEC)</Text>
+                  <Text style={[styles.headerCell, { width: 54 }]}>LOG</Text>
+                  <View style={{ width: 28 }} />
+                </View>
+              ) : exType === 'reps_only' ? (
+                <View style={styles.tableHeaderRow}>
+                  <Text style={[styles.headerCell, { flex: 0.6 }]}>SET</Text>
+                  <Text style={[styles.headerCell, { flex: 2.8 }]}>REPS</Text>
+                  <Text style={[styles.headerCell, { width: 54 }]}>LOG</Text>
+                  <View style={{ width: 28 }} />
+                </View>
+              ) : (
+                <View style={styles.tableHeaderRow}>
+                  <Text style={[styles.headerCell, { flex: 0.6 }]}>SET</Text>
+                  <Text style={[styles.headerCell, { flex: 2 }]}>
+                    {exType === 'bodyweight_reps' ? '+EXTRA (KG)' : 'WEIGHT (KG)'}
+                  </Text>
+                  <Text style={[styles.headerCell, { flex: 1.2 }]}>REPS</Text>
+                  <Text style={[styles.headerCell, { width: 54 }]}>LOG</Text>
+                  <View style={{ width: 28 }} />
+                </View>
+              )}
 
               {/* Set Rows */}
-              {se.sets.map((s, setIdx) => (
-                <View key={setIdx} style={[styles.tableRow, s.logged && styles.tableRowLogged]}>
-                  <View style={[styles.cell, { flex: 0.6, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}>
-                    <Text style={[styles.setNumText, s.logged && styles.setNumLogged]}>{s.set_number}</Text>
-                    {(() => {
-                      if (!s.logged) return null;
-                      const w = parseFloat(s.weight) || 0;
-                      const r = parseInt(s.reps) || 0;
-                      if (isBetterRecord(w, r, se.pr)) {
-                        return (
+              {se.sets.map((s, setIdx) => {
+                const setMetrics = setEntryToMetrics(s, exType, userBodyweightKg);
+                const isSetPR = s.logged && isBetterRecordForType(setMetrics, se.pr, exType);
+
+                return (
+                  <View key={setIdx}>
+                    {s.legacyNote && (
+                      <Text style={{ color: '#888888', fontSize: 10, marginLeft: 8, marginBottom: 4 }}>
+                        {s.legacyNote} — re-enter using new fields
+                      </Text>
+                    )}
+                    <View style={[styles.tableRow, s.logged && styles.tableRowLogged]}>
+                      <View style={[styles.cell, { flex: exType === 'distance_speed' ? 0.38 : 0.6, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' }]}>
+                        <Text style={[styles.setNumText, s.logged && styles.setNumLogged]}>{s.set_number}</Text>
+                        {isSetPR && (
                           <View style={styles.prChip}>
                             <Text style={styles.prChipText}>PR</Text>
                           </View>
-                        );
-                      }
-                      return null;
-                    })()}
-                  </View>
-
-                  <View style={[styles.cell, { flex: 2, flexDirection: 'row', gap: 6 }]}>
-                    <TextInput
-                      style={[styles.inputField, { flex: 1 }, s.logged && styles.inputFieldLogged]}
-                      placeholder={s.prevWeight || "0"}
-                      placeholderTextColor="#555555"
-                      keyboardType="numeric"
-                      value={s.weight}
-                      onChangeText={(val) => { if (!s.logged) updateSet(exIdx, setIdx, 'weight', val); }}
-                      editable={!s.logged}
-                    />
-                    <Pressable
-                      style={[styles.pickerBtn, s.logged && { opacity: 0.35 }]}
-                      onPress={() => {
-                        if (!s.logged) {
-                          setPickerTarget({ exIdx, setIdx });
-                          setShowWeightPickerModal(true);
-                        }
-                      }}
-                      disabled={s.logged}
-                    >
-                      <Text style={styles.pickerBtnText}>▼</Text>
-                    </Pressable>
-                  </View>
-
-                  <View style={[styles.cell, { flex: 1.2 }]}>
-                    <TextInput
-                      style={[styles.inputField, { width: '100%' }, s.logged && styles.inputFieldLogged]}
-                      placeholder={s.prevReps || "0"}
-                      placeholderTextColor="#555555"
-                      keyboardType="numeric"
-                      value={s.reps}
-                      onChangeText={(val) => { if (!s.logged) updateSet(exIdx, setIdx, 'reps', val); }}
-                      editable={!s.logged}
-                    />
-                  </View>
-
-                  <View style={{ width: 54, alignItems: 'center', justifyContent: 'center' }}>
-                    {s.logged ? (
-                      <View style={styles.loggedBadge}>
-                        <Text style={styles.loggedBadgeText}>✓</Text>
+                        )}
                       </View>
-                    ) : (
-                      <Pressable
-                        style={({ pressed }) => [styles.logSetBtn, pressed && { opacity: 0.7 }]}
-                        onPress={() => logSet(exIdx, setIdx)}
-                      >
-                        <Text style={styles.logSetText}>Log</Text>
-                      </Pressable>
-                    )}
-                  </View>
 
-                  <View style={{ width: 28, alignItems: 'center' }}>
-                    {se.sets.length > 1 && (
-                      <Pressable style={styles.deleteSetBtn} onPress={() => removeSet(exIdx, setIdx)}>
-                        <Text style={styles.deleteSetText}>−</Text>
-                      </Pressable>
-                    )}
+                      {exType === 'distance_speed' ? (
+                        <>
+                          <View style={[styles.cell, { flex: 1, paddingHorizontal: 2 }]}>
+                            <TextInput
+                              style={[
+                                styles.inputField,
+                                { width: '100%', fontSize: 14, paddingHorizontal: 4 },
+                                s.cardioAutoField === 'distance' && !s.logged && { borderColor: '#00FFFF80', color: '#00FFFF' },
+                                s.logged && styles.inputFieldLogged,
+                              ]}
+                              placeholder={s.prevDistance || '0'}
+                              placeholderTextColor="#555555"
+                              keyboardType="numeric"
+                              value={s.distance}
+                              onChangeText={(val) => { if (!s.logged) updateCardioSet(exIdx, setIdx, 'distance', val); }}
+                              editable={!s.logged}
+                            />
+                          </View>
+                          <View style={[styles.cell, { flex: 1, paddingHorizontal: 2 }]}>
+                            <TextInput
+                              style={[
+                                styles.inputField,
+                                { width: '100%', fontSize: 14, paddingHorizontal: 4 },
+                                s.cardioAutoField === 'speed' && !s.logged && { borderColor: '#00FFFF80', color: '#00FFFF' },
+                                s.logged && styles.inputFieldLogged,
+                              ]}
+                              placeholder={s.prevSpeed || '0'}
+                              placeholderTextColor="#555555"
+                              keyboardType="numeric"
+                              value={s.speed}
+                              onChangeText={(val) => { if (!s.logged) updateCardioSet(exIdx, setIdx, 'speed', val); }}
+                              editable={!s.logged}
+                            />
+                          </View>
+                          <View style={[styles.cell, { flex: 1, paddingHorizontal: 2 }]}>
+                            <TextInput
+                              style={[
+                                styles.inputField,
+                                { width: '100%', fontSize: 14, paddingHorizontal: 4 },
+                                s.cardioAutoField === 'duration' && !s.logged && { borderColor: '#00FFFF80', color: '#00FFFF' },
+                                s.logged && styles.inputFieldLogged,
+                              ]}
+                              placeholder={s.prevDuration || '5:30'}
+                              placeholderTextColor="#555555"
+                              keyboardType="numbers-and-punctuation"
+                              value={s.duration}
+                              onChangeText={(val) => { if (!s.logged) updateCardioSet(exIdx, setIdx, 'duration', val); }}
+                              editable={!s.logged}
+                            />
+                          </View>
+                        </>
+                      ) : exType === 'duration' ? (
+                        <View style={[styles.cell, { flex: 2.8, flexDirection: 'row', gap: 6 }]}>
+                          <TextInput
+                            style={[styles.inputField, { flex: 1 }, s.logged && styles.inputFieldLogged]}
+                            placeholder={s.prevDuration || '60'}
+                            placeholderTextColor="#555555"
+                            keyboardType="numeric"
+                            value={s.duration}
+                            onChangeText={(val) => { if (!s.logged) updateSet(exIdx, setIdx, 'duration', val); }}
+                            editable={!s.logged}
+                          />
+                          <Pressable
+                            style={[styles.pickerBtn, s.logged && { opacity: 0.35 }]}
+                            onPress={() => {
+                              if (!s.logged) {
+                                setPickerTarget({ exIdx, setIdx });
+                                setPickerMode('duration');
+                              }
+                            }}
+                            disabled={s.logged}
+                          >
+                            <Text style={styles.pickerBtnText}>▼</Text>
+                          </Pressable>
+                        </View>
+                      ) : exType === 'reps_only' ? (
+                        <View style={[styles.cell, { flex: 2.8 }]}>
+                          <TextInput
+                            style={[styles.inputField, { width: '100%' }, s.logged && styles.inputFieldLogged]}
+                            placeholder={s.prevReps || '0'}
+                            placeholderTextColor="#555555"
+                            keyboardType="numeric"
+                            value={s.reps}
+                            onChangeText={(val) => { if (!s.logged) updateSet(exIdx, setIdx, 'reps', val); }}
+                            editable={!s.logged}
+                          />
+                        </View>
+                      ) : (
+                        <>
+                          <View style={[styles.cell, { flex: 2, flexDirection: 'row', gap: 6 }]}>
+                            <TextInput
+                              style={[styles.inputField, { flex: 1 }, s.logged && styles.inputFieldLogged]}
+                              placeholder={s.prevWeight || '0'}
+                              placeholderTextColor="#555555"
+                              keyboardType="numeric"
+                              value={s.weight}
+                              onChangeText={(val) => { if (!s.logged) updateSet(exIdx, setIdx, 'weight', val); }}
+                              editable={!s.logged}
+                            />
+                            <Pressable
+                              style={[styles.pickerBtn, s.logged && { opacity: 0.35 }]}
+                              onPress={() => {
+                                if (!s.logged) {
+                                  setPickerTarget({ exIdx, setIdx });
+                                  setPickerMode('weight');
+                                }
+                              }}
+                              disabled={s.logged}
+                            >
+                              <Text style={styles.pickerBtnText}>▼</Text>
+                            </Pressable>
+                          </View>
+
+                          <View style={[styles.cell, { flex: 1.2 }]}>
+                            <TextInput
+                              style={[styles.inputField, { width: '100%' }, s.logged && styles.inputFieldLogged]}
+                              placeholder={s.prevReps || '0'}
+                              placeholderTextColor="#555555"
+                              keyboardType="numeric"
+                              value={s.reps}
+                              onChangeText={(val) => { if (!s.logged) updateSet(exIdx, setIdx, 'reps', val); }}
+                              editable={!s.logged}
+                            />
+                          </View>
+                        </>
+                      )}
+
+                      <View style={{ width: exType === 'distance_speed' ? 46 : 54, alignItems: 'center', justifyContent: 'center' }}>
+                        {s.logged ? (
+                          <View style={styles.loggedBadge}>
+                            <Text style={styles.loggedBadgeText}>✓</Text>
+                          </View>
+                        ) : (
+                          <Pressable
+                            style={({ pressed }) => [
+                              styles.logSetBtn,
+                              exType === 'distance_speed' && { width: 42 },
+                              pressed && { opacity: 0.7 },
+                            ]}
+                            onPress={() => logSet(exIdx, setIdx)}
+                          >
+                            <Text style={styles.logSetText}>Log</Text>
+                          </Pressable>
+                        )}
+                      </View>
+
+                      <View style={{ width: exType === 'distance_speed' ? 24 : 28, alignItems: 'center' }}>
+                        {se.sets.length > 1 && (
+                          <Pressable style={styles.deleteSetBtn} onPress={() => removeSet(exIdx, setIdx)}>
+                            <Text style={styles.deleteSetText}>−</Text>
+                          </Pressable>
+                        )}
+                      </View>
+                    </View>
                   </View>
-                </View>
-              ))}
+                );
+              })}
 
               {/* Add Set row */}
               <View style={styles.cardActionsRow}>
@@ -1139,7 +1623,7 @@ export default function WorkoutScreen() {
                     disabled={isAlreadyIn}
                   >
                     <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, paddingRight: 12 }}>
-                      <Text style={{ fontSize: 16, marginRight: 8 }}>{item.category === 'Gym' ? '🏋️' : '🤸'}</Text>
+                      <Text style={{ fontSize: 16, marginRight: 8 }}>{getExerciseEmoji(item)}</Text>
                       <Text className={`text-base font-medium flex-shrink ${isAlreadyIn ? 'text-[#666666]' : 'text-white'}`}>
                         {item.name}
                       </Text>
@@ -1162,24 +1646,26 @@ export default function WorkoutScreen() {
         </View>
       </Modal>
 
-      {/* Modal: Dual-Input Weight Dropdown Picker */}
+      {/* Modal: Quick Preset Picker (Weight or Duration) */}
       <Modal
-        visible={showWeightPickerModal}
+        visible={pickerMode !== null}
         animationType="fade"
         transparent
-        onRequestClose={() => setShowWeightPickerModal(false)}
+        onRequestClose={() => setPickerMode(null)}
       >
         <View style={styles.modalOverlay}>
           <View style={[styles.modalContent, { maxHeight: '60%' }]}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Select Standard Weight (kg)</Text>
-              <Pressable onPress={() => setShowWeightPickerModal(false)} style={styles.modalCloseBtn}>
+              <Text style={styles.modalTitle}>
+                {pickerMode === 'duration' ? 'Select Duration (sec)' : 'Select Standard Weight (kg)'}
+              </Text>
+              <Pressable onPress={() => setPickerMode(null)} style={styles.modalCloseBtn}>
                 <Text style={styles.modalCloseText}>✕</Text>
               </Pressable>
             </View>
 
             <FlatList
-              data={STANDARD_WEIGHTS}
+              data={pickerMode === 'duration' ? STANDARD_DURATIONS : STANDARD_WEIGHTS}
               keyExtractor={item => item}
               numColumns={3}
               columnWrapperStyle={{ gap: 10 }}
@@ -1192,12 +1678,19 @@ export default function WorkoutScreen() {
                   ]}
                   onPress={() => {
                     if (pickerTarget) {
-                      updateSet(pickerTarget.exIdx, pickerTarget.setIdx, 'weight', item);
+                      updateSet(
+                        pickerTarget.exIdx,
+                        pickerTarget.setIdx,
+                        pickerMode === 'duration' ? 'duration' : 'weight',
+                        item
+                      );
                     }
-                    setShowWeightPickerModal(false);
+                    setPickerMode(null);
                   }}
                 >
-                  <Text style={styles.weightGridText}>{item} kg</Text>
+                  <Text style={styles.weightGridText}>
+                    {pickerMode === 'duration' ? formatDurationSeconds(Number(item)) : `${item} kg`}
+                  </Text>
                 </Pressable>
               )}
             />

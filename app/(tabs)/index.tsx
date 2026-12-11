@@ -4,16 +4,27 @@ import { useCallback, useMemo, useState } from 'react';
 import { ActivityIndicator, Alert, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { supabase } from '../../lib/supabase';
 import { Routine } from '../../types/routines';
+import {
+  TrackingType,
+  formatDecimalCompact,
+  formatSetChip,
+  getSetVolumeKg,
+  resolveTrackingType,
+} from '../../lib/exerciseMetrics';
 
 type WorkoutSet = {
   weight: number;
   reps: number;
+  distance_km?: number;
+  speed_kmh?: number;
+  duration_seconds?: number;
   setNumber: number;
 };
 
 type WorkoutExercise = {
   name: string;
   category: 'Gym' | 'Calisthenics';
+  trackingType?: TrackingType;
   sets: WorkoutSet[];
 };
 
@@ -24,16 +35,19 @@ type RecentWorkout = {
   exerciseCount: number;
   totalSets: number;
   totalVolume: number;
+  totalReps?: number;
+  totalDistanceKm?: number;
   exercises: WorkoutExercise[];
 };
 
 const enrichWorkouts = async (workouts: any[]): Promise<RecentWorkout[]> => {
   if (!workouts || workouts.length === 0) return [];
   const workoutIds = workouts.map(w => w.id);
+  const userId = workouts[0]?.user_id;
 
   const { data: allSets, error: setsErr } = await supabase
     .from('workout_sets')
-    .select('workout_id, exercise_id, weight, reps, set_number, exercise_order, exercises(name, category)')
+    .select('*, exercises(*)')
     .in('workout_id', workoutIds)
     .order('exercise_order', { ascending: true })
     .order('set_number', { ascending: true });
@@ -41,6 +55,19 @@ const enrichWorkouts = async (workouts: any[]): Promise<RecentWorkout[]> => {
   if (setsErr) {
     console.error('Error fetching workout sets in batch:', setsErr);
     return [];
+  }
+
+  let fallbackBwKg: number | null = null;
+  if (userId) {
+    const { data: latestWeight } = await supabase
+      .from('weight_logs')
+      .select('weight')
+      .eq('user_id', userId)
+      .order('logged_at', { ascending: false })
+      .limit(1);
+    if (latestWeight && latestWeight.length > 0 && Number(latestWeight[0].weight) > 0) {
+      fallbackBwKg = Number(latestWeight[0].weight);
+    }
   }
 
   const setsByWorkout = new Map<string, any[]>();
@@ -54,19 +81,32 @@ const enrichWorkouts = async (workouts: any[]): Promise<RecentWorkout[]> => {
   return workouts.map(w => {
     const sets = setsByWorkout.get(w.id) || [];
     const uniqueExercises = new Set(sets.map((s: any) => s.exercise_id));
-    const totalVolume = sets.reduce((sum: number, s: any) => sum + (Number(s.weight) * Number(s.reps)), 0);
+
+    let totalVolume = 0;
+    let totalReps = 0;
+    let totalDistanceKm = 0;
 
     const exerciseMap = new Map<string, WorkoutExercise>();
     for (const s of sets) {
-      const exName: string = s.exercises?.name || 'Unknown Exercise';
-      const exCategoryRaw = s.exercises?.category || 'Gym';
+      const exObj = s.exercises || { name: 'Unknown Exercise', category: 'Gym' };
+      const exName: string = exObj.name || 'Unknown Exercise';
+      const exCategoryRaw = exObj.category || 'Gym';
       const exCategory: 'Gym' | 'Calisthenics' = (exCategoryRaw === 'Gym' || exCategoryRaw === 'Calisthenics') ? exCategoryRaw : 'Gym';
+      const trackingType = resolveTrackingType(exObj);
+
+      totalVolume += getSetVolumeKg(s, exObj, fallbackBwKg);
+      totalReps += Number(s.reps) || 0;
+      totalDistanceKm += Number(s.distance_km) || 0;
+
       if (!exerciseMap.has(exName)) {
-        exerciseMap.set(exName, { name: exName, category: exCategory, sets: [] });
+        exerciseMap.set(exName, { name: exName, category: exCategory, trackingType, sets: [] });
       }
       exerciseMap.get(exName)!.sets.push({
-        weight: Number(s.weight),
-        reps: Number(s.reps),
+        weight: Number(s.weight) || 0,
+        reps: Number(s.reps) || 0,
+        distance_km: Number(s.distance_km) || 0,
+        speed_kmh: Number(s.speed_kmh) || 0,
+        duration_seconds: Number(s.duration_seconds) || 0,
         setNumber: Number(s.set_number),
       });
     }
@@ -77,7 +117,9 @@ const enrichWorkouts = async (workouts: any[]): Promise<RecentWorkout[]> => {
       end_time: w.end_time,
       exerciseCount: uniqueExercises.size,
       totalSets: sets.length,
-      totalVolume,
+      totalVolume: Math.round(totalVolume),
+      totalReps,
+      totalDistanceKm: Number(totalDistanceKm.toFixed(2)),
       exercises: Array.from(exerciseMap.values()),
     };
   });
@@ -407,6 +449,9 @@ export default function HomeScreen() {
             <Text className="text-base font-semibold text-white">{formatDate(item.start_time)}</Text>
             <Text className="text-[13px] text-[#888888] mt-1">
               {item.exerciseCount} exercise{item.exerciseCount !== 1 ? 's' : ''} · {item.totalSets} set{item.totalSets !== 1 ? 's' : ''}
+              {item.totalVolume > 0 ? ` · ${item.totalVolume.toLocaleString()} kg` : ''}
+              {(item.totalDistanceKm || 0) > 0 ? ` · ${formatDecimalCompact(item.totalDistanceKm || 0)} km` : ''}
+              {item.totalVolume === 0 && (item.totalDistanceKm || 0) === 0 && (item.totalReps || 0) > 0 ? ` · ${item.totalReps} reps` : ''}
             </Text>
           </View>
 
@@ -422,7 +467,7 @@ export default function HomeScreen() {
                   {ex.sets.map((set, si) => (
                     <View key={si} style={styles.setChip}>
                       <Text style={styles.setChipText}>
-                        {set.weight > 0 ? `${set.weight}kg` : 'BW'} × {set.reps}
+                        {formatSetChip(set, ex.trackingType || 'weighted_reps')}
                       </Text>
                     </View>
                   ))}

@@ -1,5 +1,6 @@
 import exercisesData from '../data/exercises.json';
 import { createClient } from '@supabase/supabase-js';
+import { resolveBwMultiplier, resolveTrackingType } from '../lib/exerciseMetrics';
 
 const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL as string;
 const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY as string;
@@ -30,7 +31,9 @@ async function seed() {
         category: ex.category,
         target: ex.target,
         muscle_group: ex.muscle_group,
-        equipment: ex.equipment
+        equipment: ex.equipment,
+        tracking_type: resolveTrackingType(ex),
+        bw_multiplier: resolveBwMultiplier(ex),
       }));
 
     if (formattedData.length === 0) {

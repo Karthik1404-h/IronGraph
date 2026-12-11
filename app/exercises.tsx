@@ -14,6 +14,14 @@ import {
   Modal
 } from 'react-native';
 import { supabase } from '../lib/supabase';
+import {
+  TrackingType,
+  TRACKING_TYPE_OPTIONS,
+  getExerciseEmoji,
+  isMissingColumnError,
+  resolveBwMultiplier,
+  resolveTrackingType,
+} from '../lib/exerciseMetrics';
 
 type Exercise = {
   id: string;
@@ -22,7 +30,107 @@ type Exercise = {
   target?: string;
   muscle_group?: string;
   equipment?: string;
+  tracking_type?: TrackingType;
+  bw_multiplier?: number;
 };
+
+const BW_MULTIPLIER_PRESETS = [
+  { label: '1.0× (Pull-up / Dip)', value: '1' },
+  { label: '0.7× (Squat / Lunge)', value: '0.7' },
+  { label: '0.65× (Push-up)', value: '0.65' },
+  { label: '0.45× (Core / Sit-up)', value: '0.45' },
+];
+
+type TrackingSelectorProps = {
+  trackingType: TrackingType;
+  onChangeTrackingType: (t: TrackingType) => void;
+  bwMultiplier: string;
+  onChangeBwMultiplier: (val: string) => void;
+};
+
+function TrackingTypeSelector({
+  trackingType,
+  onChangeTrackingType,
+  bwMultiplier,
+  onChangeBwMultiplier,
+}: TrackingSelectorProps) {
+  return (
+    <View style={{ marginBottom: 16 }}>
+      <Text style={{ color: '#888', marginBottom: 8, fontSize: 14 }}>Tracking Type</Text>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+        {TRACKING_TYPE_OPTIONS.map((opt) => {
+          const isSelected = trackingType === opt.value;
+          return (
+            <Pressable
+              key={opt.value}
+              style={{
+                paddingHorizontal: 12,
+                paddingVertical: 9,
+                borderRadius: 12,
+                borderWidth: 1,
+                borderColor: isSelected ? '#39FF14' : '#2A2A2A',
+                backgroundColor: isSelected ? 'rgba(57, 255, 20, 0.12)' : '#141414',
+              }}
+              onPress={() => onChangeTrackingType(opt.value)}
+            >
+              <Text style={{ color: isSelected ? '#39FF14' : '#CCCCCC', fontSize: 12, fontWeight: 'bold' }}>
+                {opt.emoji} {opt.shortLabel}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+
+      {trackingType === 'bodyweight_reps' && (
+        <View style={{ marginTop: 12 }}>
+          <Text style={{ color: '#888', marginBottom: 6, fontSize: 13 }}>
+            Bodyweight Volume Multiplier (e.g. 1.0 pull-ups, 0.65 push-ups)
+          </Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
+            {BW_MULTIPLIER_PRESETS.map((preset) => {
+              const active = parseFloat(bwMultiplier) === parseFloat(preset.value);
+              return (
+                <Pressable
+                  key={preset.value}
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    borderRadius: 14,
+                    borderWidth: 1,
+                    borderColor: active ? '#39FF14' : '#2A2A2A',
+                    backgroundColor: active ? 'rgba(57, 255, 20, 0.1)' : '#141414',
+                  }}
+                  onPress={() => onChangeBwMultiplier(preset.value)}
+                >
+                  <Text style={{ color: active ? '#39FF14' : '#999', fontSize: 11, fontWeight: '600' }}>
+                    {preset.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          <TextInput
+            style={{
+              backgroundColor: '#0A0A0A',
+              borderWidth: 1,
+              borderColor: '#2A2A2A',
+              borderRadius: 10,
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+              color: '#FFFFFF',
+              fontSize: 14,
+            }}
+            keyboardType="numeric"
+            placeholder="Multiplier (e.g. 0.65)"
+            placeholderTextColor="#555555"
+            value={bwMultiplier}
+            onChangeText={onChangeBwMultiplier}
+          />
+        </View>
+      )}
+    </View>
+  );
+}
 
 const DEFAULT_GYM: string[] = [
   'Bench Press', 'Squat', 'Deadlift', 'Overhead Press', 'Barbell Row',
@@ -60,6 +168,9 @@ export default function ExerciseManagementScreen() {
   const [exercises, setExercises] = useState<Exercise[]>([]);
   const [newExerciseName, setNewExerciseName] = useState('');
   const [newExerciseCategory, setNewExerciseCategory] = useState<'Gym' | 'Calisthenics'>('Gym');
+  const [newExerciseTrackingType, setNewExerciseTrackingType] = useState<TrackingType>('weighted_reps');
+  const [newExerciseBwMultiplier, setNewExerciseBwMultiplier] = useState('1');
+  const [trackingTypeManuallyChosen, setTrackingTypeManuallyChosen] = useState(false);
   const [newExerciseMuscleGroups, setNewExerciseMuscleGroups] = useState<string[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -71,6 +182,8 @@ export default function ExerciseManagementScreen() {
   const [editingExercise, setEditingExercise] = useState<Exercise | null>(null);
   const [editName, setEditName] = useState('');
   const [editCategory, setEditCategory] = useState<'Gym' | 'Calisthenics'>('Gym');
+  const [editTrackingType, setEditTrackingType] = useState<TrackingType>('weighted_reps');
+  const [editBwMultiplier, setEditBwMultiplier] = useState('1');
   const [editMuscleGroups, setEditMuscleGroups] = useState<string[]>([]);
   const [isUpdating, setIsUpdating] = useState(false);
 
@@ -123,13 +236,30 @@ export default function ExerciseManagementScreen() {
       }
 
       if (allData.length === 0) {
-        const rowsGym = DEFAULT_GYM.map(name => ({ user_id: uid, name, category: 'Gym' }));
-        const rowsCali = DEFAULT_CALISTHENICS.map(name => ({ user_id: uid, name, category: 'Calisthenics' }));
+        const rowsGym = DEFAULT_GYM.map(name => ({
+          user_id: uid,
+          name,
+          category: 'Gym',
+          tracking_type: resolveTrackingType({ name, category: 'Gym' }),
+          bw_multiplier: resolveBwMultiplier({ name, category: 'Gym' }),
+        }));
+        const rowsCali = DEFAULT_CALISTHENICS.map(name => ({
+          user_id: uid,
+          name,
+          category: 'Calisthenics',
+          tracking_type: resolveTrackingType({ name, category: 'Calisthenics' }),
+          bw_multiplier: resolveBwMultiplier({ name, category: 'Calisthenics' }),
+        }));
         const rows = [...rowsGym, ...rowsCali];
-        const { data: inserted } = await supabase
+        let { data: inserted, error: seedErr } = await supabase
           .from('exercises')
           .insert(rows)
           .select('*');
+        if (seedErr && isMissingColumnError(seedErr)) {
+          const legacyRows = rows.map(({ user_id, name, category }) => ({ user_id, name, category }));
+          const fallback = await supabase.from('exercises').insert(legacyRows).select('*');
+          inserted = fallback.data;
+        }
         setExercises(inserted || []);
         await cacheData(cacheKey, inserted || []);
       } else {
@@ -207,16 +337,39 @@ export default function ExerciseManagementScreen() {
     setIsSubmitting(true);
     try {
       const name = newExerciseName.trim();
-      const { data, error } = await supabase
+      const parsedMultiplier = parseFloat(newExerciseBwMultiplier);
+      const bwMultiplier =
+        newExerciseTrackingType === 'bodyweight_reps' && Number.isFinite(parsedMultiplier) && parsedMultiplier > 0
+          ? parsedMultiplier
+          : 1.0;
+
+      let { data, error } = await supabase
         .from('exercises')
         .insert({
           user_id: userId,
           name: name,
           category: newExerciseCategory,
+          tracking_type: newExerciseTrackingType,
+          bw_multiplier: bwMultiplier,
           muscle_group: newExerciseMuscleGroups.length > 0 ? newExerciseMuscleGroups.join(', ') : null,
         })
         .select('*')
         .single();
+
+      if (error && isMissingColumnError(error)) {
+        const fallback = await supabase
+          .from('exercises')
+          .insert({
+            user_id: userId,
+            name: name,
+            category: newExerciseCategory,
+            muscle_group: newExerciseMuscleGroups.length > 0 ? newExerciseMuscleGroups.join(', ') : null,
+          })
+          .select('*')
+          .single();
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) throw error;
       if (data) {
@@ -227,6 +380,7 @@ export default function ExerciseManagementScreen() {
         });
         setNewExerciseName('');
         setNewExerciseMuscleGroups([]);
+        setTrackingTypeManuallyChosen(false);
       }
     } catch (err: any) {
       Alert.alert('Error', err.message || 'Failed to add exercise.');
@@ -268,6 +422,8 @@ export default function ExerciseManagementScreen() {
     // Ensure category matches a valid chip, or fallback to Gym so it's not unselected
     const validCategory = (ex.category === 'Gym' || ex.category === 'Calisthenics') ? ex.category : 'Gym';
     setEditCategory(validCategory as 'Gym' | 'Calisthenics');
+    setEditTrackingType(resolveTrackingType(ex));
+    setEditBwMultiplier(String(resolveBwMultiplier(ex)));
 
     const predefined = ['Chest', 'Back', 'Legs', 'Arms', 'Shoulders', 'Core', 'Full Body'];
     
@@ -300,16 +456,39 @@ export default function ExerciseManagementScreen() {
 
     setIsUpdating(true);
     try {
-      const { data, error } = await supabase
+      const parsedMultiplier = parseFloat(editBwMultiplier);
+      const bwMultiplier =
+        editTrackingType === 'bodyweight_reps' && Number.isFinite(parsedMultiplier) && parsedMultiplier > 0
+          ? parsedMultiplier
+          : 1.0;
+
+      let { data, error } = await supabase
         .from('exercises')
         .update({
           name: editName.trim(),
           category: editCategory,
+          tracking_type: editTrackingType,
+          bw_multiplier: bwMultiplier,
           muscle_group: editMuscleGroups.length > 0 ? editMuscleGroups.join(', ') : null,
         })
         .eq('id', editingExercise.id)
         .select('*')
         .single();
+
+      if (error && isMissingColumnError(error)) {
+        const fallback = await supabase
+          .from('exercises')
+          .update({
+            name: editName.trim(),
+            category: editCategory,
+            muscle_group: editMuscleGroups.length > 0 ? editMuscleGroups.join(', ') : null,
+          })
+          .eq('id', editingExercise.id)
+          .select('*')
+          .single();
+        data = fallback.data;
+        error = fallback.error;
+      }
 
       if (error) throw error;
       if (data) {
@@ -328,8 +507,11 @@ export default function ExerciseManagementScreen() {
   };
 
   const renderExerciseItem = ({ item }: { item: Exercise }) => {
-    const displayCat = (item.category === 'Gym' || item.category === 'Calisthenics') ? item.category : 'Gym';
-    
+    const resolvedType = resolveTrackingType(item);
+    const typeOpt = TRACKING_TYPE_OPTIONS.find(o => o.value === resolvedType);
+    const bwMult = resolvedType === 'bodyweight_reps' ? resolveBwMultiplier(item) : null;
+    const typeBadge = bwMult !== null ? `${typeOpt?.shortLabel} (${bwMult}× BW)` : typeOpt?.shortLabel;
+
     const rawString = item.muscle_group || item.target || '';
     let parts = rawString.split(',').map(s => s.trim()).filter(Boolean);
     if (item.category && item.category !== 'Gym' && item.category !== 'Calisthenics') {
@@ -340,9 +522,9 @@ export default function ExerciseManagementScreen() {
     return (
       <Pressable style={styles.exerciseCard} onPress={() => handleOpenEditModal(item)}>
         <View style={{ flex: 1 }}>
-          <Text style={styles.exerciseName}>{item.name}</Text>
+          <Text style={styles.exerciseName}>{getExerciseEmoji(item)} {item.name}</Text>
           <Text style={{ color: '#888', fontSize: 12, marginTop: 4 }}>
-            {displayCat}{displayMuscles ? ` • ${displayMuscles}` : ''}
+            {typeBadge}{displayMuscles ? ` • ${displayMuscles}` : ''}
           </Text>
         </View>
       </Pressable>
@@ -459,7 +641,16 @@ export default function ExerciseManagementScreen() {
                   placeholder={`Exercise Name (e.g. Incline Dumbbell Press)`}
                   placeholderTextColor="#555555"
                   value={newExerciseName}
-                  onChangeText={setNewExerciseName}
+                  onChangeText={(val) => {
+                    setNewExerciseName(val);
+                    if (!trackingTypeManuallyChosen) {
+                      const inferred = resolveTrackingType({ name: val, category: newExerciseCategory });
+                      setNewExerciseTrackingType(inferred);
+                      if (inferred === 'bodyweight_reps') {
+                        setNewExerciseBwMultiplier(String(resolveBwMultiplier({ name: val, category: newExerciseCategory })));
+                      }
+                    }
+                  }}
                 />
               </View>
 
@@ -474,7 +665,12 @@ export default function ExerciseManagementScreen() {
                     borderColor: newExerciseCategory === 'Gym' ? '#39FF14' : '#222222',
                     backgroundColor: newExerciseCategory === 'Gym' ? 'rgba(57, 255, 20, 0.1)' : '#1A1A1A',
                   }}
-                  onPress={() => setNewExerciseCategory('Gym')}
+                  onPress={() => {
+                    setNewExerciseCategory('Gym');
+                    if (newExerciseTrackingType === 'bodyweight_reps') {
+                      setNewExerciseTrackingType('weighted_reps');
+                    }
+                  }}
                 >
                   <Text style={{ color: newExerciseCategory === 'Gym' ? '#39FF14' : '#888888', fontWeight: 'bold' }}>
                     🏋️ Gym
@@ -491,13 +687,28 @@ export default function ExerciseManagementScreen() {
                     borderColor: newExerciseCategory === 'Calisthenics' ? '#39FF14' : '#222222',
                     backgroundColor: newExerciseCategory === 'Calisthenics' ? 'rgba(57, 255, 20, 0.1)' : '#1A1A1A',
                   }}
-                  onPress={() => setNewExerciseCategory('Calisthenics')}
+                  onPress={() => {
+                    setNewExerciseCategory('Calisthenics');
+                    if (newExerciseTrackingType === 'weighted_reps') {
+                      setNewExerciseTrackingType('bodyweight_reps');
+                    }
+                  }}
                 >
                   <Text style={{ color: newExerciseCategory === 'Calisthenics' ? '#39FF14' : '#888888', fontWeight: 'bold' }}>
                     🤸 Calisthenics
                   </Text>
                 </Pressable>
               </View>
+
+              <TrackingTypeSelector
+                trackingType={newExerciseTrackingType}
+                onChangeTrackingType={(t) => {
+                  setTrackingTypeManuallyChosen(true);
+                  setNewExerciseTrackingType(t);
+                }}
+                bwMultiplier={newExerciseBwMultiplier}
+                onChangeBwMultiplier={setNewExerciseBwMultiplier}
+              />
 
               <Text style={{ color: '#888', marginBottom: 8, fontSize: 14 }}>Muscle Groups (Optional)</Text>
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 16 }}>
@@ -632,6 +843,13 @@ export default function ExerciseManagementScreen() {
                   </Text>
                 </Pressable>
               </View>
+
+              <TrackingTypeSelector
+                trackingType={editTrackingType}
+                onChangeTrackingType={setEditTrackingType}
+                bwMultiplier={editBwMultiplier}
+                onChangeBwMultiplier={setEditBwMultiplier}
+              />
 
               <Text style={{ color: '#888', marginBottom: 8, fontSize: 14 }}>Muscle Groups</Text>
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 24 }}>
